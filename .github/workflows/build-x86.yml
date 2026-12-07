@@ -21,6 +21,8 @@ jobs:
       # Static CRT so the exe does not need the Visual C++ runtime (same as the official x64 build).
       # Applies to the i686 target only.
       CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+      # clang for bindgen (preinstalled on windows-latest runners)
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
 
     steps:
       - name: Checkout
@@ -75,6 +77,12 @@ jobs:
           New-Item -ItemType Directory -Force third_party\mpv | Out-Null
           Copy-Item $dll.FullName third_party\mpv\libmpv-2.dll -Force
           Get-Item third_party\mpv\libmpv-2.dll | Select-Object FullName, Length
+
+      - name: Enable bindgen for rquickjs-sys (no prebuilt bindings for i686)
+        shell: pwsh
+        run: |
+          cargo add rquickjs-sys@0.14.0 --features bindgen
+          & "$env:LIBCLANG_PATH\clang.exe" --version
 
       - name: Build (release, i686-pc-windows-msvc)
         shell: pwsh
