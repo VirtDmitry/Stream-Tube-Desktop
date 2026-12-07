@@ -23,6 +23,8 @@ jobs:
       CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       # clang for bindgen (preinstalled on windows-latest runners)
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      # Same pinned tag the official x64 build uses for its bundled Vulkan loader
+      VULKAN_LOADER_TAG: v1.3.296
 
     steps:
       - name: Checkout
@@ -78,6 +80,43 @@ jobs:
           Copy-Item $dll.FullName third_party\mpv\libmpv-2.dll -Force
           Get-Item third_party\mpv\libmpv-2.dll | Select-Object FullName, Length
 
+      - name: Build the 32-bit Vulkan loader
+        shell: pwsh
+        run: |
+          # libmpv-2.dll imports vulkan-1.dll. PCs without a Vulkan GPU driver don't have it, so the app
+          # loads a bundled copy from the "vulkan" sub-folder. The official one is 64-bit; this is the 32-bit twin.
+          git clone --quiet --depth 1 --branch $env:VULKAN_LOADER_TAG https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
+          cmake -S vulkan-loader -B vulkan-loader/build -A Win32 -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D CMAKE_BUILD_TYPE=Release -D CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build vulkan-loader/build --config Release --target vulkan
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan loader build failed" }
+          New-Item -ItemType Directory -Force third_party\vulkan | Out-Null
+          $dll = Get-ChildItem -Recurse vulkan-loader\build -Filter vulkan-1.dll | Select-Object -First 1
+          if (-not $dll) { throw "vulkan-1.dll not found after build" }
+          Copy-Item $dll.FullName third_party\vulkan\vulkan-1.dll
+          Copy-Item vulkan-loader\LICENSE.txt third_party\vulkan\LICENSE.txt
+          Get-Item third_party\vulkan\vulkan-1.dll | Select-Object FullName, Length
+
+      - name: Check that 32-bit libmpv loads with the bundled Vulkan loader
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          # Must run in a 32-bit PowerShell, because both DLLs are 32-bit.
+          $script = @'
+          param($vk, $mpv)
+          Add-Type -Namespace Native -Name K32 -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'
+          "64-bit process: $([Environment]::Is64BitProcess)"
+          $v = [Native.K32]::LoadLibraryW($vk)
+          if ($v -eq [IntPtr]::Zero) { throw "vulkan-1.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          $m = [Native.K32]::LoadLibraryW($mpv)
+          if ($m -eq [IntPtr]::Zero) { throw "libmpv-2.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          "libmpv and the Vulkan loader load"
+          '@
+          Set-Content -Path check-libmpv.ps1 -Value $script
+          $ps32 = "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+          & $ps32 -NoProfile -ExecutionPolicy Bypass -File check-libmpv.ps1 (Resolve-Path third_party\vulkan\vulkan-1.dll).Path (Resolve-Path third_party\mpv\libmpv-2.dll).Path
+          if ($LASTEXITCODE -ne 0) { throw "libmpv check failed" }
+
       - name: Enable bindgen for rquickjs-sys (no prebuilt bindings for i686)
         shell: pwsh
         run: |
@@ -113,6 +152,10 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\i686-pc-windows-msvc\release\streamtube.exe $out
           Copy-Item third_party\mpv\libmpv-2.dll $out
+
+          # Bundled 32-bit Vulkan loader (the app loads it from .\vulkan when Windows has no vulkan-1.dll)
+          New-Item -ItemType Directory -Force "$out\vulkan" | Out-Null
+          Copy-Item third_party\vulkan\vulkan-1.dll, third_party\vulkan\LICENSE.txt "$out\vulkan\"
 
           # 32-bit yt-dlp, placed next to the exe (official x86 build works on 32-bit Windows 10).
           Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_x86.exe" -OutFile "$out\yt-dlp.exe"
