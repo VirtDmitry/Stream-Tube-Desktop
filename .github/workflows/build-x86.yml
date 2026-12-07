@@ -1,0 +1,105 @@
+name: Build Windows x86 (32-bit, unofficial)
+
+# Manual run only: Actions tab -> this workflow -> "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag, branch or commit to build (empty = default branch). A release tag such as v1.0.4 is the safest choice."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-x86:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      # Static CRT so the exe does not need the Visual C++ runtime (same as the official x64 build).
+      # Applies to the i686 target only.
+      CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Show project config (for diagnostics)
+        shell: pwsh
+        run: |
+          Get-Content Cargo.toml -TotalCount 12
+          if (Test-Path .cargo) {
+            Get-ChildItem .cargo -Recurse -File | ForEach-Object {
+              "--- $($_.FullName)"
+              Get-Content $_.FullName
+            }
+          }
+          if (Test-Path third_party) { Get-ChildItem third_party -Recurse | Select-Object -First 30 FullName }
+
+      - name: Install Rust (stable) with the i686 target
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target i686-pc-windows-msvc
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: i686-msvc
+
+      - name: Download 32-bit libmpv
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Show what the latest shinchiro release offers for i686 (helps if the pattern below ever stops matching).
+          gh release view --repo shinchiro/mpv-winbuild-cmake --json tagName,assets --jq '.tagName, (.assets[].name | select(test("i686")))'
+
+          New-Item -ItemType Directory -Force mpv-dl | Out-Null
+          # "mpv-dev-i686-2*" matches the plain build (e.g. mpv-dev-i686-2026xxxx-git-....7z)
+          # and skips the "-v3-" variant, which needs a newer CPU (AVX2).
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern "mpv-dev-i686-2*.7z" --dir mpv-dl
+          $archive = Get-ChildItem mpv-dl -Filter *.7z | Select-Object -First 1
+          if (-not $archive) { throw "32-bit libmpv archive not found" }
+
+          7z x $archive.FullName -ompv-dl\x -y | Out-Null
+          $dll = Get-ChildItem mpv-dl\x -Recurse -Filter libmpv-2.dll | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside the archive" }
+
+          New-Item -ItemType Directory -Force third_party\mpv | Out-Null
+          Copy-Item $dll.FullName third_party\mpv\libmpv-2.dll -Force
+          Get-Item third_party\mpv\libmpv-2.dll | Select-Object FullName, Length
+
+      - name: Build (release, i686-pc-windows-msvc)
+        shell: pwsh
+        run: cargo build --release --target i686-pc-windows-msvc
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist\StreamTube-x86"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\i686-pc-windows-msvc\release\streamtube.exe $out
+          Copy-Item third_party\mpv\libmpv-2.dll $out
+
+          # 32-bit yt-dlp, placed next to the exe (official x86 build works on 32-bit Windows 10).
+          Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_x86.exe" -OutFile "$out\yt-dlp.exe"
+
+          # Portable mode (supported in newer releases): settings and history stay in .\Data.
+          New-Item -ItemType File "$out\portable.txt" -Force | Out-Null
+
+          Compress-Archive -Path "$out\*" -DestinationPath dist\StreamTube-x86.zip -Force
+          Get-ChildItem $out | Select-Object Name, Length
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamTube-x86-unofficial
+          path: dist/StreamTube-x86.zip
+          if-no-files-found: error
