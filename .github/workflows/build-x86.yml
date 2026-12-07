@@ -84,6 +84,24 @@ jobs:
           cargo add rquickjs-sys@0.14.0 --features bindgen
           & "$env:LIBCLANG_PATH\clang.exe" --version
 
+      - name: Patch src/tray.rs for 32-bit (packed struct field reference)
+        shell: pwsh
+        run: |
+          # On x86 the Windows NOTIFYICONDATAW struct is packed(1), so taking &mut to its szTip field is a hard error.
+          # Work on a copy of the array and write it back.
+          $path = "src\tray.rs"
+          $text = [IO.File]::ReadAllText($path)
+          $pattern = '(?s)(?<indent>[ \t]+)for \(dest, source\) in icon\.szTip\.iter_mut\(\)(?<rest>\.zip\(.*?\r?\n\k<indent>\})'
+          $replacement = @'
+          ${indent}let mut sz_tip = icon.szTip;
+          ${indent}for (dest, source) in sz_tip.iter_mut()${rest}
+          ${indent}icon.szTip = sz_tip;
+          '@
+          $new = [regex]::Replace($text, $pattern, $replacement, 1)
+          if ($new -eq $text) { throw "tray.rs patch did not match - send lines 25-60 of src/tray.rs" }
+          [IO.File]::WriteAllText($path, $new, (New-Object Text.UTF8Encoding($false)))
+          Select-String -Path $path -Pattern "sz_tip" -Context 1,2
+
       - name: Build (release, i686-pc-windows-msvc)
         shell: pwsh
         run: cargo build --release --target i686-pc-windows-msvc
